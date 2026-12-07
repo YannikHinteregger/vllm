@@ -41,9 +41,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     PUSH_REG_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
+    NixlPushChunkJob,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
+    NixlPushConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
+    _ChunkRetirement,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
@@ -53,12 +58,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
 )
+from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import (
     create_request,
+    create_vllm_config,
     expand_strided_descs,
+    make_kv_cache_config,
     make_nixl_push_scheduler,
     pair_groups,
     pair_locals,
@@ -379,6 +387,92 @@ class TestPushScheduler:
         assert d_req.request_id not in meta.push_registrations
 
 
+class TestChunkedPushScheduler:
+    @staticmethod
+    def _scheduler_with_request():
+        """A chunked-push scheduler and a 40-token request on blocks 1-3 of 16
+        tokens, with the scheduler output that resolves the request's blocks."""
+        vllm_config = create_vllm_config(
+            kv_connector="NixlPushConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"enable_chunked_push": True},
+        )
+        kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=8)
+        sched = NixlPushConnectorScheduler(
+            vllm_config, "test-prefill-engine", kv_cache_config
+        )
+        request = create_request(num_tokens=40, block_size=16, do_remote_decode=True)
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["transfer_id"] = "xfer-0"
+        sched.update_state_after_alloc(request, _BlocksMock(([1, 2, 3],)), 0)
+
+        output = SchedulerOutput.make_empty()
+        output.preempted_req_ids = set()
+        output.kv_connector_block_state = KVConnectorBlockState(
+            req_ids={request.request_id},
+            resolve_block_ids=lambda _: ([1, 2, 3],),
+            boundary_state_offloads={},
+        )
+        return sched, request, output
+
+    def test_chunk_jobs_cover_newly_computed_blocks(self):
+        sched, request, output = self._scheduler_with_request()
+
+        output.num_scheduled_tokens = {request.request_id: 32}
+        (first,) = sched.build_connector_meta(output).push_chunk_jobs
+        assert (first.start_block, first.end_block, first.block_ids) == (0, 2, [1, 2])
+
+        request.num_computed_tokens = 32
+        output.num_scheduled_tokens = {request.request_id: 8}
+        (last,) = sched.build_connector_meta(output).push_chunk_jobs
+        # The partial last block goes out once the prompt is complete.
+        assert (last.start_block, last.end_block, last.block_ids) == (2, 3, [3])
+        assert last.total_blocks == 3
+
+    def test_request_generating_more_tokens_is_pushed_whole(self):
+        sched, _, output = self._scheduler_with_request()
+        request = create_request(num_tokens=40, block_size=16, do_remote_decode=True)
+        request.max_tokens = 4
+        sched.update_state_after_alloc(request, _BlocksMock(([4, 5, 6],)), 0)
+
+        output.num_scheduled_tokens = {request.request_id: 40}
+        assert sched.build_connector_meta(output).push_chunk_jobs == []
+
+    def test_preempted_request_pushes_again_from_first_block(self):
+        sched, request, output = self._scheduler_with_request()
+        output.num_scheduled_tokens = {request.request_id: 32}
+        sched.build_connector_meta(output)
+
+        output.preempted_req_ids = {request.request_id}
+        output.num_scheduled_tokens = {}
+        meta = sched.build_connector_meta(output)
+        assert meta.push_chunk_preemptions == {request.request_id}
+        assert meta.push_chunk_jobs == []
+
+        # Scheduled again once recomputed.
+        sched.update_state_after_alloc(request, _BlocksMock(([1, 2, 3],)), 0)
+        output.preempted_req_ids = set()
+        output.num_scheduled_tokens = {request.request_id: 32}
+        (job,) = sched.build_connector_meta(output).push_chunk_jobs
+        assert (job.start_block, job.end_block) == (0, 2)
+
+    @pytest.mark.parametrize("tracked", [True, False])
+    def test_only_tracked_aborts_reach_the_worker(self, tracked):
+        from vllm.v1.request import RequestStatus
+
+        sched, request, output = self._scheduler_with_request()
+        if not tracked:  # e.g. the scheduler fell back to whole push
+            sched._chunk_trackers.clear()
+        request.status = RequestStatus.FINISHED_ABORTED
+        sched.request_finished(request, ([1, 2, 3],))
+
+        output.num_scheduled_tokens = {}
+        meta = sched.build_connector_meta(output)
+        assert meta.push_chunk_aborts == ({request.request_id} if tracked else set())
+        assert request.request_id in meta.reqs_not_processed
+        assert sched.build_connector_meta(output).push_chunk_aborts == set()
+
+
 # ----------------------------------------------------------------- #
 #  Worker-side tests                                                 #
 # ----------------------------------------------------------------- #
@@ -390,6 +484,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
 
     start_push_calls: list[tuple[str, tuple[list[int], ...], dict[str, object]]]
     writes: list[str]
+    notifs: list[str]
 
     @classmethod
     def fresh(cls) -> Self:
@@ -407,13 +502,20 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_finished_blocks = {}
         w._pending_d_registrations = {}
         w._reg_send_inbox = queue.Queue()
-        w._finished_blocks_inbox = queue.Queue()
+        w._prefill_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
         w._evict_finished_inbox = queue.Queue()
         w._deferred_push_inbox = queue.Queue()
         w._push_writer_wake = threading.Event()
         w._push_writer_stop = threading.Event()
         w._push_writer_thread = None
+        w._chunked_push = False
+        w._chunk_deferred = []
+        w._chunk_states = {}
+        w._chunk_transfers = {}
+        w._chunk_transfer_tasks = {}
+        w._next_chunk_transfer_id = 0
+        w._chunk_retirements = []
 
         # Base worker fields touched by start_load_kv / _get_new_notifs.
         w._recving_metadata = {}
@@ -504,6 +606,332 @@ def _registration_data(
     if transfer_id is not None:
         data["transfer_id"] = transfer_id
     return data
+
+
+def _chunk_job(start_block: int, end_block: int) -> NixlPushChunkJob:
+    return NixlPushChunkJob(
+        request_id="req-p",
+        block_ids=[1, 2][start_block:end_block],
+        start_block=start_block,
+        end_block=end_block,
+        total_blocks=2,
+        transfer_id="xfer-0",
+    )
+
+
+def _chunk_worker() -> _StubWriterWorker:
+    """A chunked-push worker for request "req-p", whose D side "req-d" has
+    registered blocks 100 and 101 and is handshaked. WRITEs are recorded as
+    (local blocks, remote blocks, notify), and completion notifications as
+    D's request id."""
+    w = _StubWriterWorker.fresh()
+    w._chunked_push = True
+    w._pending_d_registrations["xfer-0"] = _registration_data(
+        "req-d", local_block_ids=((100, 101),)
+    )
+    w._ensure_handshake = lambda *a, **k: None
+    w._chunk_path_supported = lambda job, reg_data: True
+    w._logical_to_kernel_block_ids = lambda blocks, ratio: blocks
+    w.nixl_wrapper = MagicMock()
+    w.xfer_stats = MagicMock()
+    w._lease_extension = 20
+    w.writes = []
+
+    def xfer(req_id, meta, *, notify=True):
+        w.writes.append((meta.local_block_ids, meta.remote.block_ids, notify))
+        return [len(w.writes)]
+
+    w._xfer_blocks_for_req = xfer
+    w.notifs = []
+    w._send_completion_notif = lambda reg_data: w.notifs.append(reg_data["request_id"])
+    return w
+
+
+def _run_writer_pass(w: _StubWriterWorker) -> None:
+    """The chunk steps of one writer pass."""
+    w._process_chunk_jobs()
+    w._poll_chunk_transfers()
+    w._notify_completed_chunk_requests()
+    w._process_chunk_handoffs()
+
+
+def _publish(w: _StubWriterWorker, *jobs: NixlPushChunkJob, ready: bool = True):
+    """Publish jobs as `wait_for_save` does, and have the writer take them;
+    their event reports `ready`."""
+    meta = NixlConnectorMetadata()
+    meta.push_chunk_jobs = list(jobs)
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker.torch.Event"
+    ) as event:
+        event.return_value.query.return_value = ready
+        w.finish_chunk_step(meta)
+    w._take_prefill_inbox()
+
+
+def _run_writer_until_idle(w: _StubWriterWorker) -> None:
+    """Run the writer thread until it has no queued or deferred chunk jobs."""
+    t = threading.Thread(target=w._push_writer_loop, daemon=True)
+    t.start()
+    try:
+        deadline = time.perf_counter() + 2.0
+        while (
+            w._chunk_deferred or not w._prefill_inbox.empty()
+        ) and time.perf_counter() < deadline:
+            time.sleep(0.01)
+    finally:
+        w._push_writer_stop.set()
+        w._push_writer_wake.set()
+        t.join(timeout=2)
+
+
+def test_d_is_notified_once_every_write_is_done():
+    w = _chunk_worker()
+    w.nixl_wrapper.check_xfer_state.return_value = "PROC"
+    _publish(w, _chunk_job(0, 1), _chunk_job(1, 2))
+    _run_writer_pass(w)
+    # The last chunk does not wait for the earlier one, and no WRITE notifies.
+    assert w.writes == [(([1],), ([100],), False), (([2],), ([101],), False)]
+    assert "decode-engine" in w._engine_last_active
+    assert w.notifs == []
+
+    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    _run_writer_pass(w)
+    _run_writer_pass(w)
+    assert w.notifs == ["req-d"]
+
+
+def test_d_is_not_notified_before_the_last_chunk():
+    w = _chunk_worker()
+    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    _publish(w, _chunk_job(0, 1))
+    _run_writer_pass(w)
+    # The first chunk is done, but the rest of the prompt is not computed yet.
+    assert w.notifs == []
+
+    _publish(w, _chunk_job(1, 2))
+    _run_writer_pass(w)
+    assert w.notifs == ["req-d"]
+
+
+def test_completion_notif_goes_to_each_d_rank_written():
+    w = _StubWriterWorker.fresh()
+    w.nixl_wrapper = MagicMock()
+    w.world_size = 2
+    w._remote_agents["decode-engine"] = {(0, 0): "agent-0", (0, 1): "agent-1"}
+    w.source_ranks = {"decode-engine": [(1,)]}
+    w._single_remote_stage = lambda engine_id: MagicMock(pp_rank=0)
+    w._send_completion_notif(_registration_data("req-d"))
+    w.nixl_wrapper.send_notif.assert_called_once_with("agent-1", notif_msg=b"req-d:2")
+
+
+@pytest.mark.parametrize("notification", ["sent", "failed"])
+def test_notified_request_is_not_pushed_again(notification):
+    # D is notified at most once. A request whose notification was sent is
+    # reported as a whole-request push whose WRITEs completed; one whose
+    # notification raised may have notified D anyway, so it is left to the
+    # lease, as a failed whole-request push is.
+    w = _chunk_worker()
+    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    if notification == "failed":
+        w._send_completion_notif = MagicMock(side_effect=RuntimeError("send"))
+    _publish(w, _chunk_job(0, 2))
+    _run_writer_pass(w)
+    assert "req-p" not in w._sending_transfers
+
+    w._set_chunk_finished("req-p", ([1, 2],), "xfer-0")
+    w._process_chunk_handoffs()
+    assert w.start_push_calls == []
+    assert "req-p" not in w._push_finished_blocks
+    assert "req-p" not in w._chunk_states
+    assert w._sending_transfers.get("req-p") == ([] if notification == "sent" else None)
+
+
+def test_job_that_raises_fails_only_its_request():
+    w = _chunk_worker()
+    w._pending_d_registrations["xfer-q"] = _registration_data(
+        "req-q", local_block_ids=((200,),), transfer_id="xfer-q"
+    )
+    # Raises KeyError for req-p's job.
+    w._chunk_path_supported = lambda job, reg_data: {"req-q": True}[job.request_id]
+    other = NixlPushChunkJob(
+        "req-q", [5], start_block=0, end_block=1, total_blocks=1, transfer_id="xfer-q"
+    )
+    _publish(w, _chunk_job(0, 2), other)
+    w._process_chunk_jobs()
+    assert w._chunk_states["req-p"].failed
+    assert w.writes == [(([5],), ([200],), False)]
+
+
+@pytest.mark.parametrize(
+    "start, end, expected",
+    [
+        (0, 2, None),  # in D's prefix cache
+        (1, 3, ([12], [200])),  # straddles it
+        (2, 4, ([12, 13], [200, 201])),  # in D's uncached suffix
+    ],
+)
+def test_chunk_maps_onto_the_blocks_d_registered(start, end, expected):
+    # A 4-block prompt whose first 2 blocks D has cached: D registered only
+    # its 2 uncached blocks.
+    job = NixlPushChunkJob(
+        request_id="req-p",
+        block_ids=[10, 11, 12, 13][start:end],
+        start_block=start,
+        end_block=end,
+        total_blocks=4,
+        transfer_id="xfer-0",
+    )
+    d_blocks = [200, 201]
+    ranges = NixlPushConnectorWorker._chunk_block_ranges(job, len(d_blocks))
+    if expected is None:
+        assert ranges is None
+    else:
+        assert ranges is not None
+        local, remote = ranges
+        assert (job.block_ids[local], d_blocks[remote]) == expected
+
+
+def _fail_writes(w: _StubWriterWorker) -> None:
+    """Make in-flight WRITEs report failure when polled."""
+    w._log_failure = MagicMock()
+    w._handle_failed_transfer = lambda req_id, handle, failed: (
+        failed.add(req_id) or True
+    )
+    w.nixl_wrapper.check_xfer_state.return_value = "ERR"
+
+
+@pytest.mark.parametrize(
+    "cause",
+    ["failed_write", "failed_submission", "incompatible_peer", "no_handshake"],
+)
+def test_request_with_an_unwritten_chunk_is_pushed_whole(cause):
+    w = _chunk_worker()
+    if cause == "failed_write":
+        _fail_writes(w)
+    elif cause == "failed_submission":  # `transfer` raised, handle released
+        w._xfer_blocks_for_req = lambda req_id, meta, notify=True: (
+            w._send_failures.add(req_id) or []
+        )
+    elif cause == "incompatible_peer":  # e.g. a decode peer with a different TP
+        w._chunk_path_supported = lambda job, reg_data: False
+    else:  # D is not handshaked yet
+        w._ensure_handshake = lambda *a, **k: Future()
+    _publish(w, _chunk_job(0, 1), _chunk_job(1, 2))
+    w._process_chunk_jobs()
+    w._poll_chunk_transfers()
+    w._process_chunk_jobs()
+    w._notify_completed_chunk_requests()
+    # Once a chunk fails, the rest is not written, as it is pushed whole.
+    assert len(w.writes) == (2 if cause == "failed_write" else 0)
+    assert not any(notify for _, _, notify in w.writes)
+    assert w.notifs == []
+
+    w._set_chunk_finished("req-p", ([1, 2],), "xfer-0")
+    w._process_chunk_handoffs()
+    assert w.start_push_calls == [
+        ("req-p", ([1, 2],), _registration_data("req-d", local_block_ids=((100, 101),)))
+    ]
+
+
+def test_finished_request_without_registration_waits_as_whole_push():
+    w = _chunk_worker()
+    w._pending_d_registrations.clear()
+    _publish(w, _chunk_job(0, 2))
+    w._process_chunk_jobs()
+    w._set_chunk_finished("req-p", ([1, 2],), "xfer-0")
+    w._process_chunk_handoffs()
+    assert w._push_finished_blocks == {"req-p": (([1, 2],), "xfer-0")}
+
+    w._process_chunk_jobs()
+    assert w._chunk_deferred == []
+    assert w.writes == []
+
+
+def test_request_finishing_with_its_chunk_job_queued_is_not_pushed_whole():
+    # The writer takes the chunk job and the finished request in one pass.
+    w = _chunk_worker()
+    meta = NixlConnectorMetadata()
+    meta.push_chunk_jobs = [_chunk_job(0, 2)]
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker.torch.Event"
+    ) as event:
+        event.return_value.query.return_value = True
+        w.finish_chunk_step(meta)
+    w._prefill_inbox.put(("req-p", ([1, 2],), "xfer-0"))  # as start_load_kv does
+
+    w._take_prefill_inbox()
+    assert w.start_push_calls == []
+    assert w._chunk_states["req-p"].finished_blocks == ([1, 2],)
+
+
+def _retire(w: _StubWriterWorker, preempted: bool) -> threading.Event:
+    """Hand the writer what handle_preemptions sends for "req-p" when it is
+    preempted or aborted; the event is set once its WRITEs have settled."""
+    retirement = _ChunkRetirement(
+        preempted={"req-p"} if preempted else set(),
+        aborted=set() if preempted else {"req-p"},
+    )
+    w._prefill_inbox.put(retirement)
+    w._take_prefill_inbox()
+    w._process_chunk_jobs()
+    w._poll_chunk_transfers()
+    return retirement.done
+
+
+@pytest.mark.parametrize("preempted", [True, False])
+def test_retired_request_settles_its_writes_and_drops_its_jobs(preempted):
+    w = _chunk_worker()
+    w.nixl_wrapper.check_xfer_state.return_value = "PROC"
+    _publish(w, _chunk_job(0, 1))
+    w._process_chunk_jobs()
+    _publish(w, _chunk_job(1, 2), ready=False)
+
+    # The job still waiting for its event is dropped, and the wait lasts
+    # until the WRITE no longer reads the blocks.
+    settled = _retire(w, preempted)
+    assert w._chunk_deferred == []
+    assert not settled.is_set()
+    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    w._poll_chunk_transfers()
+    assert settled.is_set()
+    assert len(w.writes) == 1
+
+
+@pytest.mark.parametrize("notified", [False, True])
+def test_preempted_request_is_pushed_again_unless_d_was_notified(notified):
+    w = _chunk_worker()
+    w.nixl_wrapper.check_xfer_state.return_value = "DONE" if notified else "PROC"
+    _publish(w, _chunk_job(0, 2))
+    _run_writer_pass(w)
+    settled = _retire(w, preempted=True)
+    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    _run_writer_pass(w)
+    assert settled.is_set()
+    # D is notified only for a computation whose WRITEs all completed before
+    # the preemption.
+    assert w.notifs == (["req-d"] if notified else [])
+
+    # D may already be decoding once notified, so the recomputed prompt is
+    # pushed again only if it was not.
+    _publish(w, _chunk_job(0, 2))
+    _run_writer_pass(w)
+    assert len(w.writes) == (1 if notified else 2)
+    assert w.notifs == ["req-d"]
+
+
+def test_evicted_request_drops_its_chunk_jobs():
+    # Its lease expired, e.g. because D never registered.
+    w = _chunk_worker()
+    w._pending_d_registrations.clear()
+    w.nixl_wrapper.get_new_notifs.return_value = {}
+    _publish(w, _chunk_job(0, 2))
+    w._process_chunk_jobs()
+    w._evict_finished_inbox.put("req-p")
+
+    _run_writer_until_idle(w)
+    assert w._chunk_deferred == []
+    assert "req-p" not in w._chunk_states
+    assert w.writes == []
 
 
 class TestPushWriterRegSend:
@@ -745,6 +1173,23 @@ class TestPushWriterTransferId:
 
 
 class TestPushWriterStartLoadKv:
+    def test_prefill_inbox_matches_stashed_registration(self):
+        """Run the writer-loop's finished-blocks drain against a
+        pre-populated _pending_d_registrations entry."""
+        w = _StubWriterWorker.fresh()
+        w._pending_d_registrations["xfer-C"] = _registration_data(
+            "req-C", transfer_id="xfer-C"
+        )
+
+        # Simulate start_load_kv enqueuing finished blocks.
+        w._prefill_inbox.put(("req-C", ([10, 11, 12],), "xfer-C"))
+
+        w._take_prefill_inbox()
+
+        assert len(w.start_push_calls) == 1
+        assert w.start_push_calls[0][0] == "req-C"
+        assert "xfer-C" not in w._pending_d_registrations
+
     def test_start_load_kv_enqueues_to_writer(self, monkeypatch: pytest.MonkeyPatch):
         """`start_load_kv` should hand registrations + finished blocks
         to the writer queues without doing matching itself."""
@@ -767,7 +1212,7 @@ class TestPushWriterStartLoadKv:
 
         # Things are queued for the writer; nothing fires yet.
         assert w._reg_send_inbox.qsize() == 1
-        assert w._finished_blocks_inbox.get_nowait() == (
+        assert w._prefill_inbox.get_nowait() == (
             "req-E",
             ([5, 6, 7],),
             "xfer-E",
@@ -791,7 +1236,7 @@ class TestPushWriterStartLoadKv:
 
         w.start_load_kv(meta)
 
-        assert w._finished_blocks_inbox.empty() is (not sharded)
+        assert w._prefill_inbox.empty() is (not sharded)
         assert ("req" in w._reqs_to_process) is sharded
         assert ("req" in w._reqs_to_send) is sharded
         assert w._push_writer_wake.is_set() is sharded
@@ -818,7 +1263,11 @@ def test_do_start_push_kv_defers_then_writes_when_handshake_ready(
     w = _StubWriterWorker.fresh()
     monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, ratio: x)
     xfer_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(w, "_xfer_blocks_for_req", lambda **kw: xfer_calls.append(kw))
+    monkeypatch.setattr(
+        w,
+        "_xfer_blocks_for_req",
+        lambda **kw: xfer_calls.append(kw) or [len(xfer_calls)],
+    )
 
     fut: Future = Future()
     monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: fut)
@@ -932,7 +1381,9 @@ def _eviction_worker(
     monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda blocks, ratio: blocks)
     w.writes = []
     monkeypatch.setattr(
-        w, "_xfer_blocks_for_req", lambda req_id, meta: w.writes.append(req_id)
+        w,
+        "_xfer_blocks_for_req",
+        lambda req_id, meta, notify=True: w.writes.append(req_id) or [len(w.writes)],
     )
     return w
 
@@ -951,6 +1402,18 @@ def test_active_push_refreshes_engine_last_active(monkeypatch: pytest.MonkeyPatc
 
     assert w._engine_last_active["decode-engine"] > stale
     assert w.writes == ["req"]
+
+
+def test_whole_push_publishes_its_write_handles(monkeypatch: pytest.MonkeyPatch):
+    w = _eviction_worker(engine_ttl=3600.0, monkeypatch=monkeypatch)
+    w._remote_agents["decode-engine"] = {(0, 0): "agent-decode"}
+    monkeypatch.setattr(
+        w, "_xfer_blocks_for_req", lambda req_id, meta, notify=True: [1000, 1001]
+    )
+
+    _real_do_start_push_kv(w, "req", ([1, 2, 3],), _registration_data("req"))
+
+    assert w._sending_transfers["req"] == [1000, 1001]
 
 
 @pytest.mark.parametrize("inflight", [False, True])
@@ -1581,7 +2044,7 @@ class TestPushWriterNegative:
         w.start_load_kv(meta)
 
         assert w._reg_send_inbox.qsize() == 0
-        assert w._finished_blocks_inbox.qsize() == 0
+        assert w._prefill_inbox.qsize() == 0
         # Wake should NOT be set if there was nothing to push.
         assert not w._push_writer_wake.is_set()
 
@@ -1776,15 +2239,13 @@ class TestPushWriterMlaReplication:
 
         w._xfer_blocks = _fake_xfer
 
-        w._xfer_blocks_for_req(req_id="p-req", meta=self._req(engine_id))
+        handles = w._xfer_blocks_for_req(req_id="p-req", meta=self._req(engine_id))
 
         # Every handshook D rank must receive a real WRITE of the latent...
         assert sorted(written) == [0, 1]
         # ...and no rank may be fobbed off with a bare completion notif.
         assert w.nixl_wrapper.send_notif.call_count == 0
-        # All of the request's WRITE handles must be tracked together, so the
-        # engine thread never sees a partial set and double-frees the request.
-        assert sorted(w._sending_transfers["p-req"]) == [1000, 1001]
+        assert sorted(handles) == [1000, 1001]
 
     def test_replica_rank_with_nothing_to_write_finishes_at_once(self):
         """With P TP > D TP, another P rank writes the replicated latent; this
@@ -1792,8 +2253,14 @@ class TestPushWriterMlaReplication:
         blocks until the lease expires."""
         w, engine_id = self._mla_worker_writing_to(d_ranks=())
         w._xfer_blocks = MagicMock(side_effect=AssertionError("nothing to write"))
+        w._ensure_handshake = lambda *a, **k: None
 
-        w._xfer_blocks_for_req(req_id="p-req", meta=self._req(engine_id))
+        NixlPushConnectorWorker._start_push_kv(
+            w,
+            "p-req",
+            ([100, 101],),
+            _registration_data("d-req", local_block_ids=([200, 201],)),
+        )
 
         assert w._pop_done_transfers(w._sending_transfers) == ({"p-req"}, set())
 

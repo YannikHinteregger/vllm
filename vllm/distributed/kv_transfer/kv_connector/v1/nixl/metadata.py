@@ -301,6 +301,22 @@ class ReqMeta:
     covered_sub_blocks: list[range] | None = None
 
 
+@dataclass(frozen=True)
+class NixlPushChunkJob:
+    """Prompt blocks `[start_block, end_block)` of a running request, with
+    their ids in its full-attention block table. `total_blocks` is the
+    prompt's block count; the job that ends there is the request's last.
+    `transfer_id` pairs the request with D's registration.
+    """
+
+    request_id: ReqId
+    block_ids: list[int]
+    start_block: int
+    end_block: int
+    total_blocks: int
+    transfer_id: TransferId
+
+
 class NixlConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
@@ -323,6 +339,13 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # transfer_id) to be matched against pending D registrations on the
         # P worker.
         self.push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
+        # Push mode (P side): computed prompt blocks to send before the request
+        # finishes, and the chunk-pushed requests preempted or aborted since
+        # the last step, whose chunk WRITEs are settled before their blocks are
+        # reused.
+        self.push_chunk_jobs: list[NixlPushChunkJob] = []
+        self.push_chunk_preemptions: set[ReqId] = set()
+        self.push_chunk_aborts: set[ReqId] = set()
 
     def _add_new_req(
         self,

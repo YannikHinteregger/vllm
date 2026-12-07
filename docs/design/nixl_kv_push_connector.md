@@ -17,6 +17,47 @@ Explicit `NixlPullConnector` and `NixlPushConnector` names ignore this option.
 Under `MultiConnector`, set `transfer_mode` in the NIXL child's
 `kv_connector_extra_config`.
 
+## Chunked prefill push
+
+`NixlPushConnector` can send completed prompt blocks after each prefill chunk
+instead of waiting for the request to finish. It is enabled on the producer by
+`enable_chunked_push` in `kv_connector_extra_config` (see
+[NIXL connector usage](../features/nixl_connector_usage.md)) and is off by
+default. Chunked push is used only in the configurations it is tested in: a
+device KV buffer, PP1, PCP1, DCP1, one transferable full-attention cache group,
+and P and D with the same TP. In other configurations a warning is logged and
+requests are pushed whole.
+
+Chunked push changes only when blocks are written. Block lifetimes are those of
+whole-request push: a running request owns its blocks, preemption and abort
+release them, and a finished request holds them under the KV lease
+(`kv_lease_duration`), which D's heartbeats extend.
+
+* While the request runs, each step's newly computed prompt blocks are written
+  to D once the step's event completes, without a notification.
+* D decodes once the normal completion notification arrives, so it must follow
+  all of the request's data. The writer sends it with `send_notif` once the
+  last prompt block's WRITE has been submitted and every WRITE of the request
+  is `DONE`. A notification attached to a WRITE would be sent when the UCX
+  endpoint flush completes, which some UCX versions report before all of an
+  SGL WRITE's data is posted.
+* When the request finishes, the existing whole-request path reports it once D
+  has been notified. If a chunk was not written and D was not notified (D not
+  handshaked yet, an incompatible peer or a failed WRITE), the whole request
+  is written instead; if D has not registered yet, the request waits for its
+  registration as a whole-request push does. D is notified at most once: if
+  sending the notification fails, it may still have reached D, so the request
+  is left to the lease, as a failed whole-request push is.
+* When the request is preempted or aborted, `handle_preemptions` drops its
+  queued chunk jobs and waits for its submitted WRITEs before the blocks can be
+  reused. A preempted request is pushed again from the first block once
+  recomputed, so D's blocks end up holding a single complete version before
+  the notification. If D was already notified, which async
+  scheduling allows before the request finishes, nothing is pushed again.
+
+D only reads its blocks after the completion notification, so the D-side
+scheduler and decode admission path are unchanged.
+
 This document describes the threading, queues, and scheduling
 interactions specific to the push design. The pull-mode design is
 unchanged; the push connector reuses the same handshake, NIXL agent
@@ -49,7 +90,7 @@ sequenceDiagram
     note over PSched,PWriter: P side - prefill, stage finished blocks
     PSched->>PSched: request_finished, stash blocks
     PSched->>PWorker: build_connector_meta -> meta.push_finished_blocks
-    PWorker->>PWriter: enqueue (req_id, blocks) on _finished_blocks_inbox
+    PWorker->>PWriter: enqueue (req_id, blocks) on _prefill_inbox
 
     note over PWriter: P writer matches and WRITEs
     PWriter->>PWriter: get_new_notifs returns PUSH_REG, route via _handle_push_reg_notif
